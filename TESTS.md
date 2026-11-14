@@ -1,0 +1,4 @@
+- Write tests that validate behavior or functionality.
+- Do not write tests for the sake of code coverage.
+- Write tests that do not easily break.
+- Do not delete existing tests without asking the user.
