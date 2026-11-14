@@ -302,3 +302,78 @@ def test_embed_prompts_resilient_multiple_bad_chunks_across_partitions() -> None
 
     assert skipped == []
     assert [rel for rel, _chunk, _vec in emb] == ["bad1.txt", "ok1.py", "bad2.txt", "ok2.py", "ok3.py"]
+
+
+def test_incremental_per_file_persistence_resumes_after_failure(tmp_path: Path) -> None:
+    """PERS-A1: committed files before a mid-run VLLMError are skipped on resume."""
+    (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("b = 2\n", encoding="utf-8")
+    (tmp_path / "c.py").write_text("c = 3\n", encoding="utf-8")
+
+    def fail_on_c(texts: list[str], base_url: str | None = None, model: str = "m") -> list[np.ndarray]:
+        if any("c.py" in t for t in texts):
+            raise code_embed.VLLMError("Could not reach vLLM endpoint", status_code=None)
+        return [np.ones(4, dtype=np.float32) for _ in texts]
+
+    with (
+        patch.object(code_embed, "embed_texts", side_effect=fail_on_c),
+        pytest.raises(code_embed.VLLMError),
+    ):
+        code_embed.index_repo(tmp_path, cache_dir=tmp_path / ".cache")
+
+    with patch.object(code_embed, "embed_texts", side_effect=_fake_embed):
+        resumed = code_embed.index_repo(tmp_path, cache_dir=tmp_path / ".cache")
+
+    assert resumed["skipped_files"] == 2
+    assert resumed["indexed_files"] == 1
+    assert resumed["total_chunks"] == 3
+
+
+def test_rebuild_clears_tables_before_first_file(tmp_path: Path) -> None:
+    """PERS-U1: rebuild=True clears existing chunks and files before processing any file."""
+    (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
+    cache = tmp_path / ".cache"
+
+    with patch.object(code_embed, "embed_texts", side_effect=_fake_embed):
+        first = code_embed.index_repo(tmp_path, cache_dir=cache)
+    assert first["total_chunks"] == 1
+
+    # Add b.py and fail on a.py during rebuild; prior chunks must already be cleared
+    (tmp_path / "b.py").write_text("b = 2\n", encoding="utf-8")
+
+    def fail_always(texts: list[str], base_url: str | None = None, model: str = "m") -> list[np.ndarray]:
+        raise code_embed.VLLMError("server down", status_code=503)
+
+    with (
+        patch.object(code_embed, "embed_texts", side_effect=fail_always),
+        pytest.raises(code_embed.VLLMError),
+    ):
+        code_embed.index_repo(tmp_path, rebuild=True, cache_dir=cache)
+
+    status = code_embed.status_repo(tmp_path, cache_dir=cache)
+    assert status["files"] == 0
+    assert status["chunks"] == 0
+
+
+def test_modified_and_deleted_files_update_chunks_cleanly(tmp_path: Path) -> None:
+    """Modifying a file replaces its old chunks; deleting a file removes its chunks and row."""
+    f1 = tmp_path / "one.py"
+    f2 = tmp_path / "two.py"
+    f1.write_text("v1 = 1\n", encoding="utf-8")
+    f2.write_text("v2 = 2\n", encoding="utf-8")
+    cache = tmp_path / ".cache"
+
+    with patch.object(code_embed, "embed_texts", side_effect=_fake_embed):
+        first = code_embed.index_repo(tmp_path, cache_dir=cache)
+        assert first["total_chunks"] == 2
+
+        f1.write_text("v1_updated = 10\n", encoding="utf-8")
+        f2.unlink()
+        second = code_embed.index_repo(tmp_path, cache_dir=cache)
+        assert second["indexed_files"] == 1
+        assert second["removed_files"] == 1
+        assert second["total_chunks"] == 1
+
+        search_res = code_embed.search_repo("v1_updated", tmp_path, cache_dir=cache)
+        assert len(search_res["results"]) == 1
+        assert search_res["results"][0]["text"] == "v1_updated = 10"

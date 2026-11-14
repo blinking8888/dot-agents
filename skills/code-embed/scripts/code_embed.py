@@ -481,6 +481,32 @@ def _init_db(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path)")
 
 
+def _persist_file_chunks(
+    conn: sqlite3.Connection,
+    rel: str,
+    digest: str,
+    embedded_items: list[tuple[str, Chunk, np.ndarray]],
+) -> None:
+    """Replace chunks and SHA-256 hash for a single file and commit."""
+    conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
+    conn.execute(
+        "INSERT OR REPLACE INTO files (path, sha256, updated_at) VALUES (?, ?, ?)",
+        (rel, digest, time.time()),
+    )
+    if embedded_items:
+        conn.executemany(
+            """
+            INSERT INTO chunks (path, start_line, end_line, text, embedding)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                (rel, chunk.start_line, chunk.end_line, chunk.text, vec.tobytes())
+                for _item_rel, chunk, vec in embedded_items
+            ],
+        )
+    conn.commit()
+
+
 def _require_dir(root: Path) -> Path:
     resolved = root.resolve()
     if not resolved.is_dir():
@@ -528,44 +554,26 @@ def index_repo(
             else:
                 changed_files.append((rel, digest, chunk_text(content)))
 
-        pending_prompts: list[tuple[str, Chunk, str]] = []
-        for rel, _digest, chunks in changed_files:
-            for chunk in chunks:
-                pending_prompts.append((rel, chunk, format_document_prompt(rel, chunk.text)))
-
-        embedded_items, skipped_chunks = embed_prompts_resilient(
-            pending_prompts, batch_size=batch_size, base_url=base_url
-        )
-
-        now = time.time()
         if rebuild:
             conn.execute("DELETE FROM chunks")
             conn.execute("DELETE FROM files")
+            conn.commit()
         elif removed_paths:
             conn.executemany("DELETE FROM chunks WHERE path = ?", [(p,) for p in removed_paths])
             conn.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in removed_paths])
+            conn.commit()
 
-        if changed_files:
-            conn.executemany(
-                "DELETE FROM chunks WHERE path = ?",
-                [(rel,) for rel, _digest, _chunks in changed_files],
+        skipped_chunks: list[dict[str, Any]] = []
+        for rel, digest, chunks in changed_files:
+            file_prompts = [
+                (rel, chunk, format_document_prompt(rel, chunk.text)) for chunk in chunks
+            ]
+            embedded_items, file_skipped = embed_prompts_resilient(
+                file_prompts, batch_size=batch_size, base_url=base_url
             )
-            conn.executemany(
-                "INSERT OR REPLACE INTO files (path, sha256, updated_at) VALUES (?, ?, ?)",
-                [(rel, digest, now) for rel, digest, _chunks in changed_files],
-            )
+            skipped_chunks.extend(file_skipped)
+            _persist_file_chunks(conn, rel, digest, embedded_items)
 
-        if embedded_items:
-            conn.executemany(
-                """
-                INSERT INTO chunks (path, start_line, end_line, text, embedding)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                [
-                    (rel, chunk.start_line, chunk.end_line, chunk.text, vec.tobytes())
-                    for rel, chunk, vec in embedded_items
-                ],
-            )
         total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
 
     return {
