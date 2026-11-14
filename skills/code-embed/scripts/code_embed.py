@@ -63,6 +63,7 @@ SKIP_PATTERNS = {
 }
 MAX_FILE_BYTES = 524_288
 MAX_CHUNK_CHARS = 4000
+MIN_CHUNK_CHARS = 256
 
 DEFAULT_URL = "http://localhost:8000"
 DEFAULT_MODEL = "google/embeddinggemma-2"
@@ -73,6 +74,10 @@ HTTP_TIMEOUT_SECONDS = 120
 
 class VLLMError(RuntimeError):
     """Raised when the vLLM embedding endpoint is unreachable or returns an error."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,7 +349,10 @@ def embed_texts(
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise VLLMError(f"vLLM endpoint {endpoint} returned HTTP {exc.code}: {detail}") from exc
+        raise VLLMError(
+            f"vLLM endpoint {endpoint} returned HTTP {exc.code}: {detail}",
+            status_code=exc.code,
+        ) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise VLLMError(f"Could not reach vLLM endpoint {endpoint}: {exc}") from exc
 
@@ -360,6 +368,81 @@ def embed_texts(
             f"vLLM endpoint {endpoint} returned {len(vectors)} embeddings for {len(texts)} inputs"
         )
     return vectors
+
+
+def _is_context_length_error(exc: VLLMError) -> bool:
+    """Return True if exc represents a vLLM HTTP 400 context-length error."""
+    if exc.status_code is not None and exc.status_code != 400:
+        return False
+    msg = str(exc).lower()
+    return "context length" in msg or "max_model_len" in msg
+
+
+def _embed_single_with_shrink(
+    rel: str,
+    chunk: Chunk,
+    base_url: str | None = None,
+) -> tuple[list[tuple[str, Chunk, np.ndarray]], list[dict[str, Any]]]:
+    """Shrink a failing chunk by half down to MIN_CHUNK_CHARS on HTTP 400."""
+    text = chunk.text
+    while len(text) > MIN_CHUNK_CHARS:
+        text = text[: max(MIN_CHUNK_CHARS, len(text) // 2)]
+        prompt = format_document_prompt(rel, text)
+        try:
+            vec = embed_texts([prompt], base_url=base_url)[0]
+            return [(rel, Chunk(chunk.start_line, chunk.end_line, text), vec)], []
+        except VLLMError as exc:
+            if not _is_context_length_error(exc):
+                raise
+    return [], [
+        {
+            "path": rel,
+            "start_line": chunk.start_line,
+            "end_line": chunk.end_line,
+            "reason": "context_length_exceeded",
+        }
+    ]
+
+
+def _embed_batch_recursive(
+    batch: list[tuple[str, Chunk, str]],
+    base_url: str | None = None,
+) -> tuple[list[tuple[str, Chunk, np.ndarray]], list[dict[str, Any]]]:
+    """Embed a batch, bisecting on HTTP 400 context-length errors."""
+    if not batch:
+        return [], []
+    try:
+        vecs = embed_texts([item[2] for item in batch], base_url=base_url)
+        embedded = [
+            (rel, chunk, vec) for (rel, chunk, _prompt), vec in zip(batch, vecs, strict=True)
+        ]
+        return embedded, []
+    except VLLMError as exc:
+        if not _is_context_length_error(exc):
+            raise
+        if len(batch) == 1:
+            rel, chunk, _prompt = batch[0]
+            return _embed_single_with_shrink(rel, chunk, base_url=base_url)
+        mid = len(batch) // 2
+        left_emb, left_skip = _embed_batch_recursive(batch[:mid], base_url=base_url)
+        right_emb, right_skip = _embed_batch_recursive(batch[mid:], base_url=base_url)
+        return left_emb + right_emb, left_skip + right_skip
+
+
+def embed_prompts_resilient(
+    items: list[tuple[str, Chunk, str]],
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    base_url: str | None = None,
+) -> tuple[list[tuple[str, Chunk, np.ndarray]], list[dict[str, Any]]]:
+    """Embed prompt items in batches, bisecting and shrinking on HTTP 400 errors."""
+    embedded: list[tuple[str, Chunk, np.ndarray]] = []
+    skipped_chunks: list[dict[str, Any]] = []
+    for offset in range(0, len(items), batch_size):
+        batch = items[offset : offset + batch_size]
+        emb, skip = _embed_batch_recursive(batch, base_url=base_url)
+        embedded.extend(emb)
+        skipped_chunks.extend(skip)
+    return embedded, skipped_chunks
 
 
 def check_vllm_health(base_url: str | None = None) -> bool:
@@ -450,10 +533,9 @@ def index_repo(
             for chunk in chunks:
                 pending_prompts.append((rel, chunk, format_document_prompt(rel, chunk.text)))
 
-        vectors: list[np.ndarray] = []
-        for offset in range(0, len(pending_prompts), batch_size):
-            batch = [item[2] for item in pending_prompts[offset : offset + batch_size]]
-            vectors.extend(embed_texts(batch, base_url=base_url))
+        embedded_items, skipped_chunks = embed_prompts_resilient(
+            pending_prompts, batch_size=batch_size, base_url=base_url
+        )
 
         now = time.time()
         if rebuild:
@@ -473,7 +555,7 @@ def index_repo(
                 [(rel, digest, now) for rel, digest, _chunks in changed_files],
             )
 
-        if pending_prompts:
+        if embedded_items:
             conn.executemany(
                 """
                 INSERT INTO chunks (path, start_line, end_line, text, embedding)
@@ -481,7 +563,7 @@ def index_repo(
                 """,
                 [
                     (rel, chunk.start_line, chunk.end_line, chunk.text, vec.tobytes())
-                    for (rel, chunk, _prompt), vec in zip(pending_prompts, vectors, strict=True)
+                    for rel, chunk, vec in embedded_items
                 ],
             )
         total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
@@ -493,6 +575,7 @@ def index_repo(
         "skipped_files": skipped_files,
         "removed_files": len(removed_paths),
         "skipped_large_files": skipped_large_files,
+        "skipped_chunks": skipped_chunks,
         "total_chunks": total_chunks,
     }
 
