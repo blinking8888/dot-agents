@@ -565,6 +565,9 @@ def index_repo(
 
         skipped_chunks: list[dict[str, Any]] = []
         for rel, digest, chunks in changed_files:
+            if not chunks:
+                _persist_file_chunks(conn, rel, digest, [])
+                continue
             file_prompts = [
                 (rel, chunk, format_document_prompt(rel, chunk.text)) for chunk in chunks
             ]

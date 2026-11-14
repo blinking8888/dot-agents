@@ -377,3 +377,76 @@ def test_modified_and_deleted_files_update_chunks_cleanly(tmp_path: Path) -> Non
         search_res = code_embed.search_repo("v1_updated", tmp_path, cache_dir=cache)
         assert len(search_res["results"]) == 1
         assert search_res["results"][0]["text"] == "v1_updated = 10"
+
+
+def test_mid_run_failure_on_update_preserves_prior_chunks(tmp_path: Path) -> None:
+    """Failing while re-indexing a modified file keeps its previous chunks intact."""
+    a = tmp_path / "a.py"
+    b = tmp_path / "b.py"
+    a.write_text("a = 1\n", encoding="utf-8")
+    b.write_text("b = 1\n", encoding="utf-8")
+    cache = tmp_path / ".cache"
+
+    with patch.object(code_embed, "embed_texts", side_effect=_fake_embed):
+        code_embed.index_repo(tmp_path, cache_dir=cache)
+
+    a.write_text("a = 2\n", encoding="utf-8")
+    b.write_text("b = 2\n", encoding="utf-8")
+
+    def fail_on_b(texts: list[str], base_url: str | None = None, model: str = "m") -> list[np.ndarray]:
+        if any("b.py" in t for t in texts):
+            raise code_embed.VLLMError("server down", status_code=503)
+        return [np.ones(4, dtype=np.float32) for _ in texts]
+
+    with (
+        patch.object(code_embed, "embed_texts", side_effect=fail_on_b),
+        pytest.raises(code_embed.VLLMError),
+    ):
+        code_embed.index_repo(tmp_path, cache_dir=cache)
+
+    with patch.object(code_embed, "embed_texts", side_effect=_fake_embed):
+        res = code_embed.search_repo("b", tmp_path, cache_dir=cache)
+        b_chunks = [r["text"] for r in res["results"] if r["path"] == "b.py"]
+        assert b_chunks == ["b = 1"]
+
+
+def test_empty_file_persists_hash_and_is_skipped_next_run(tmp_path: Path) -> None:
+    """Empty or whitespace-only file commits 0 chunks and is skipped on subsequent index."""
+    (tmp_path / "empty.py").write_text("   \n\n", encoding="utf-8")
+    cache = tmp_path / ".cache"
+
+    with patch.object(code_embed, "embed_texts", side_effect=_fake_embed):
+        first = code_embed.index_repo(tmp_path, cache_dir=cache)
+        second = code_embed.index_repo(tmp_path, cache_dir=cache)
+
+    assert first["indexed_files"] == 1
+    assert first["total_chunks"] == 0
+    assert second["skipped_files"] == 1
+    assert second["indexed_files"] == 0
+
+
+def test_multi_batch_file_atomicity_on_error(tmp_path: Path) -> None:
+    """If batch 2 of a multi-batch file fails, zero chunks are committed for that file."""
+    lines = "\n".join(f"line_{i} = {i}" for i in range(250))
+    (tmp_path / "big.py").write_text(lines, encoding="utf-8")
+    cache = tmp_path / ".cache"
+    call_num = 0
+
+    def fail_second_batch(
+        texts: list[str], base_url: str | None = None, model: str = "m"
+    ) -> list[np.ndarray]:
+        nonlocal call_num
+        call_num += 1
+        if call_num >= 2:
+            raise code_embed.VLLMError("server down", status_code=503)
+        return [np.ones(4, dtype=np.float32) for _ in texts]
+
+    with (
+        patch.object(code_embed, "embed_texts", side_effect=fail_second_batch),
+        pytest.raises(code_embed.VLLMError),
+    ):
+        code_embed.index_repo(tmp_path, batch_size=1, cache_dir=cache)
+
+    status = code_embed.status_repo(tmp_path, cache_dir=cache)
+    assert status["files"] == 0
+    assert status["chunks"] == 0
