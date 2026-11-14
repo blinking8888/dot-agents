@@ -32,7 +32,7 @@ uv run skills/code-embed/scripts/code_embed.py status --root .
 
 ### 2. Index or Incrementally Update a Repository
 
-Index tracked and non-ignored text files (up to 512 KiB per file). Unchanged files are skipped by SHA-256 hash. Removed files are purged from the database. Build/minified artifacts (`dist/`, `build/`, `*.min.js`, `*.map`, lockfiles) and optional `.embedignore` glob patterns in the repository root are skipped automatically.
+Index tracked and non-ignored text files. Unchanged files are skipped by SHA-256 hash. Removed files are purged from the database.
 
 ```bash
 uv run skills/code-embed/scripts/code_embed.py index --root .
@@ -41,8 +41,6 @@ uv run skills/code-embed/scripts/code_embed.py index --root .
 Options:
 - `--batch-size N`: embeddings per HTTP request (default `32`).
 - `--rebuild`: drop and rebuild all chunks from scratch.
-
-Output includes `skipped_large_files` (files over 512 KiB) and `skipped_chunks` (chunks that still exceed the token limit after shrinking).
 
 ### 3. Clear Repository Index
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import codecs
-import fnmatch
 import hashlib
 import json
 import os
@@ -31,39 +30,7 @@ import numpy as np
 DEFAULT_CHUNK_SIZE = 120
 DEFAULT_OVERLAP = 20
 BINARY_SNIFF_BYTES = 8192
-SKIP_DIRS = {
-    ".git",
-    "__pycache__",
-    "node_modules",
-    ".venv",
-    "venv",
-    ".mypy_cache",
-    ".pytest_cache",
-    "dist",
-    "build",
-    ".next",
-    "target",
-    "coverage",
-}
-# Lockfiles and minified/generated files that are non-source or exceed context length limits
-SKIP_PATTERNS = {
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "Cargo.lock",
-    "poetry.lock",
-    "Pipfile.lock",
-    "composer.lock",
-    "bun.lockb",
-    "*.min.js",
-    "*.min.css",
-    "*.map",
-    "*.bundle.js",
-    ".embedignore",
-}
-MAX_FILE_BYTES = 524_288
-MAX_CHUNK_CHARS = 4000
-MIN_CHUNK_CHARS = 256
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
 
 DEFAULT_URL = "http://localhost:8000"
 DEFAULT_MODEL = "google/embeddinggemma-2"
@@ -74,10 +41,6 @@ HTTP_TIMEOUT_SECONDS = 120
 
 class VLLMError(RuntimeError):
     """Raised when the vLLM embedding endpoint is unreachable or returns an error."""
-
-    def __init__(self, message: str, status_code: int | None = None) -> None:
-        super().__init__(message)
-        self.status_code = status_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,9 +131,6 @@ def chunk_text(
     while i < len(lines):
         end = min(i + chunk_size, len(lines))
         chunk_body = "\n".join(lines[i:end])
-        # Safety truncate chunk if character length exceeds MAX_CHUNK_CHARS (to avoid exceeding vLLM 2048 token limit)
-        if len(chunk_body) > MAX_CHUNK_CHARS:
-            chunk_body = chunk_body[:MAX_CHUNK_CHARS]
         if chunk_body.strip():
             chunks.append(Chunk(start_line=i + 1, end_line=end, text=chunk_body))
         if end == len(lines):
@@ -203,46 +163,6 @@ def format_query_prompt(query: str) -> str:
     return f"task: code retrieval | query: {query}"
 
 
-def load_embedignore(root: Path) -> list[str]:
-    """Load non-empty, non-comment glob patterns from .embedignore if present."""
-    ignore_file = root / ".embedignore"
-    if not ignore_file.is_file():
-        return []
-    try:
-        lines = ignore_file.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return []
-    patterns: list[str] = []
-    for raw in lines:
-        line = raw.strip()
-        if line and not line.startswith("#"):
-            cleaned = line.lstrip("/")
-            if cleaned:
-                patterns.append(cleaned)
-    return patterns
-
-
-def is_ignored_path(rel_path: Path, ignore_patterns: list[str]) -> bool:
-    """Return True if rel_path matches SKIP_DIRS, SKIP_PATTERNS, or .embedignore rules."""
-    if any(part in SKIP_DIRS for part in rel_path.parts[:-1]):
-        return True
-    name = rel_path.name
-    if name in SKIP_PATTERNS or any(fnmatch.fnmatch(name, pat) for pat in SKIP_PATTERNS):
-        return True
-    rel_posix = rel_path.as_posix()
-    for pat in ignore_patterns:
-        if pat.endswith("/"):
-            clean = pat.rstrip("/")
-            if rel_posix.startswith(f"{clean}/") or fnmatch.fnmatch(rel_posix, f"*/{clean}/*"):
-                return True
-            continue
-        if "/" not in pat and any(part == pat for part in rel_path.parts[:-1]):
-            return True
-        if fnmatch.fnmatch(rel_posix, pat) or fnmatch.fnmatch(name, pat):
-            return True
-    return False
-
-
 def _git_discover_files(root: Path) -> list[Path] | None:
     """Use git ls-files to list tracked and non-ignored untracked files."""
     try:
@@ -267,6 +187,8 @@ def _git_discover_files(root: Path) -> list[Path] | None:
         if not raw:
             continue
         candidate = root / raw.decode("utf-8", errors="surrogateescape")
+        if any(part in SKIP_DIRS for part in candidate.relative_to(root).parts[:-1]):
+            continue
         if candidate.is_file() and not candidate.is_symlink():
             paths.append(candidate)
     return paths
@@ -284,38 +206,14 @@ def _walk_discover_files(root: Path) -> list[Path]:
     return paths
 
 
-def _discover_files_with_skipped(root: Path) -> tuple[list[Path], list[str]]:
-    """Discover non-ignored text files under root and return skipped large relative paths."""
+def discover_files(root: Path) -> list[Path]:
+    """Discover non-ignored, non-binary text files under root."""
     resolved = root.resolve()
     candidates = _git_discover_files(resolved)
     if candidates is None:
         candidates = _walk_discover_files(resolved)
 
-    ignore_patterns = load_embedignore(resolved)
-    included: list[Path] = []
-    skipped_large: list[str] = []
-
-    for path in sorted(candidates):
-        rel = path.relative_to(resolved)
-        if is_ignored_path(rel, ignore_patterns):
-            continue
-        if not is_text_file(path):
-            continue
-        try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                skipped_large.append(rel.as_posix())
-                continue
-        except OSError:
-            continue
-        included.append(path)
-
-    return included, skipped_large
-
-
-def discover_files(root: Path) -> list[Path]:
-    """Discover non-ignored, non-binary text files under root."""
-    included, _skipped_large = _discover_files_with_skipped(root)
-    return included
+    return sorted(path for path in candidates if is_text_file(path))
 
 
 def _urlopen(req: urllib.request.Request, timeout: float):
@@ -349,10 +247,7 @@ def embed_texts(
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise VLLMError(
-            f"vLLM endpoint {endpoint} returned HTTP {exc.code}: {detail}",
-            status_code=exc.code,
-        ) from exc
+        raise VLLMError(f"vLLM endpoint {endpoint} returned HTTP {exc.code}: {detail}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise VLLMError(f"Could not reach vLLM endpoint {endpoint}: {exc}") from exc
 
@@ -368,81 +263,6 @@ def embed_texts(
             f"vLLM endpoint {endpoint} returned {len(vectors)} embeddings for {len(texts)} inputs"
         )
     return vectors
-
-
-def _is_context_length_error(exc: VLLMError) -> bool:
-    """Return True if exc represents a vLLM HTTP 400 context-length error."""
-    if exc.status_code is not None and exc.status_code != 400:
-        return False
-    msg = str(exc).lower()
-    return "context length" in msg or "max_model_len" in msg
-
-
-def _embed_single_with_shrink(
-    rel: str,
-    chunk: Chunk,
-    base_url: str | None = None,
-) -> tuple[list[tuple[str, Chunk, np.ndarray]], list[dict[str, Any]]]:
-    """Shrink a failing chunk by half down to MIN_CHUNK_CHARS on HTTP 400."""
-    text = chunk.text
-    while len(text) > MIN_CHUNK_CHARS:
-        text = text[: max(MIN_CHUNK_CHARS, len(text) // 2)]
-        prompt = format_document_prompt(rel, text)
-        try:
-            vec = embed_texts([prompt], base_url=base_url)[0]
-            return [(rel, Chunk(chunk.start_line, chunk.end_line, text), vec)], []
-        except VLLMError as exc:
-            if not _is_context_length_error(exc):
-                raise
-    return [], [
-        {
-            "path": rel,
-            "start_line": chunk.start_line,
-            "end_line": chunk.end_line,
-            "reason": "context_length_exceeded",
-        }
-    ]
-
-
-def _embed_batch_recursive(
-    batch: list[tuple[str, Chunk, str]],
-    base_url: str | None = None,
-) -> tuple[list[tuple[str, Chunk, np.ndarray]], list[dict[str, Any]]]:
-    """Embed a batch, bisecting on HTTP 400 context-length errors."""
-    if not batch:
-        return [], []
-    try:
-        vecs = embed_texts([item[2] for item in batch], base_url=base_url)
-        embedded = [
-            (rel, chunk, vec) for (rel, chunk, _prompt), vec in zip(batch, vecs, strict=True)
-        ]
-        return embedded, []
-    except VLLMError as exc:
-        if not _is_context_length_error(exc):
-            raise
-        if len(batch) == 1:
-            rel, chunk, _prompt = batch[0]
-            return _embed_single_with_shrink(rel, chunk, base_url=base_url)
-        mid = len(batch) // 2
-        left_emb, left_skip = _embed_batch_recursive(batch[:mid], base_url=base_url)
-        right_emb, right_skip = _embed_batch_recursive(batch[mid:], base_url=base_url)
-        return left_emb + right_emb, left_skip + right_skip
-
-
-def embed_prompts_resilient(
-    items: list[tuple[str, Chunk, str]],
-    batch_size: int = DEFAULT_BATCH_SIZE,
-    base_url: str | None = None,
-) -> tuple[list[tuple[str, Chunk, np.ndarray]], list[dict[str, Any]]]:
-    """Embed prompt items in batches, bisecting and shrinking on HTTP 400 errors."""
-    embedded: list[tuple[str, Chunk, np.ndarray]] = []
-    skipped_chunks: list[dict[str, Any]] = []
-    for offset in range(0, len(items), batch_size):
-        batch = items[offset : offset + batch_size]
-        emb, skip = _embed_batch_recursive(batch, base_url=base_url)
-        embedded.extend(emb)
-        skipped_chunks.extend(skip)
-    return embedded, skipped_chunks
 
 
 def check_vllm_health(base_url: str | None = None) -> bool:
@@ -481,32 +301,6 @@ def _init_db(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path)")
 
 
-def _persist_file_chunks(
-    conn: sqlite3.Connection,
-    rel: str,
-    digest: str,
-    embedded_items: list[tuple[str, Chunk, np.ndarray]],
-) -> None:
-    """Replace chunks and SHA-256 hash for a single file and commit."""
-    conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
-    conn.execute(
-        "INSERT OR REPLACE INTO files (path, sha256, updated_at) VALUES (?, ?, ?)",
-        (rel, digest, time.time()),
-    )
-    if embedded_items:
-        conn.executemany(
-            """
-            INSERT INTO chunks (path, start_line, end_line, text, embedding)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            [
-                (rel, chunk.start_line, chunk.end_line, chunk.text, vec.tobytes())
-                for _item_rel, chunk, vec in embedded_items
-            ],
-        )
-    conn.commit()
-
-
 def _require_dir(root: Path) -> Path:
     resolved = root.resolve()
     if not resolved.is_dir():
@@ -529,7 +323,7 @@ def index_repo(
     db_path = db_path_for_root(resolved_root, cache_dir=cache_dir)
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    discovered, skipped_large_files = _discover_files_with_skipped(resolved_root)
+    discovered = discover_files(resolved_root)
     current_contents: dict[str, tuple[str, str]] = {}
     for file_path in discovered:
         content = read_text_if_valid(file_path)
@@ -554,29 +348,45 @@ def index_repo(
             else:
                 changed_files.append((rel, digest, chunk_text(content)))
 
+        pending_prompts: list[tuple[str, Chunk, str]] = []
+        for rel, _digest, chunks in changed_files:
+            for chunk in chunks:
+                pending_prompts.append((rel, chunk, format_document_prompt(rel, chunk.text)))
+
+        vectors: list[np.ndarray] = []
+        for offset in range(0, len(pending_prompts), batch_size):
+            batch = [item[2] for item in pending_prompts[offset : offset + batch_size]]
+            vectors.extend(embed_texts(batch, base_url=base_url))
+
+        now = time.time()
         if rebuild:
             conn.execute("DELETE FROM chunks")
             conn.execute("DELETE FROM files")
-            conn.commit()
         elif removed_paths:
             conn.executemany("DELETE FROM chunks WHERE path = ?", [(p,) for p in removed_paths])
             conn.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in removed_paths])
-            conn.commit()
 
-        skipped_chunks: list[dict[str, Any]] = []
-        for rel, digest, chunks in changed_files:
-            if not chunks:
-                _persist_file_chunks(conn, rel, digest, [])
-                continue
-            file_prompts = [
-                (rel, chunk, format_document_prompt(rel, chunk.text)) for chunk in chunks
-            ]
-            embedded_items, file_skipped = embed_prompts_resilient(
-                file_prompts, batch_size=batch_size, base_url=base_url
+        if changed_files:
+            conn.executemany(
+                "DELETE FROM chunks WHERE path = ?",
+                [(rel,) for rel, _digest, _chunks in changed_files],
             )
-            skipped_chunks.extend(file_skipped)
-            _persist_file_chunks(conn, rel, digest, embedded_items)
+            conn.executemany(
+                "INSERT OR REPLACE INTO files (path, sha256, updated_at) VALUES (?, ?, ?)",
+                [(rel, digest, now) for rel, digest, _chunks in changed_files],
+            )
 
+        if pending_prompts:
+            conn.executemany(
+                """
+                INSERT INTO chunks (path, start_line, end_line, text, embedding)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (rel, chunk.start_line, chunk.end_line, chunk.text, vec.tobytes())
+                    for (rel, chunk, _prompt), vec in zip(pending_prompts, vectors, strict=True)
+                ],
+            )
         total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
 
     return {
@@ -585,8 +395,6 @@ def index_repo(
         "indexed_files": len(changed_files),
         "skipped_files": skipped_files,
         "removed_files": len(removed_paths),
-        "skipped_large_files": skipped_large_files,
-        "skipped_chunks": skipped_chunks,
         "total_chunks": total_chunks,
     }
 
