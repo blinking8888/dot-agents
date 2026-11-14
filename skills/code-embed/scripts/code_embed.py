@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import fnmatch
 import hashlib
 import json
 import os
@@ -30,8 +31,21 @@ import numpy as np
 DEFAULT_CHUNK_SIZE = 120
 DEFAULT_OVERLAP = 20
 BINARY_SNIFF_BYTES = 8192
-SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
-# Lockfiles and minified files that are non-source or exceed context length limits
+SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".mypy_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
+    ".next",
+    "target",
+    "coverage",
+}
+# Lockfiles and minified/generated files that are non-source or exceed context length limits
 SKIP_PATTERNS = {
     "package-lock.json",
     "pnpm-lock.yaml",
@@ -41,7 +55,13 @@ SKIP_PATTERNS = {
     "Pipfile.lock",
     "composer.lock",
     "bun.lockb",
+    "*.min.js",
+    "*.min.css",
+    "*.map",
+    "*.bundle.js",
+    ".embedignore",
 }
+MAX_FILE_BYTES = 524_288
 MAX_CHUNK_CHARS = 4000
 
 DEFAULT_URL = "http://localhost:8000"
@@ -178,6 +198,46 @@ def format_query_prompt(query: str) -> str:
     return f"task: code retrieval | query: {query}"
 
 
+def load_embedignore(root: Path) -> list[str]:
+    """Load non-empty, non-comment glob patterns from .embedignore if present."""
+    ignore_file = root / ".embedignore"
+    if not ignore_file.is_file():
+        return []
+    try:
+        lines = ignore_file.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    patterns: list[str] = []
+    for raw in lines:
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            cleaned = line.lstrip("/")
+            if cleaned:
+                patterns.append(cleaned)
+    return patterns
+
+
+def is_ignored_path(rel_path: Path, ignore_patterns: list[str]) -> bool:
+    """Return True if rel_path matches SKIP_DIRS, SKIP_PATTERNS, or .embedignore rules."""
+    if any(part in SKIP_DIRS for part in rel_path.parts[:-1]):
+        return True
+    name = rel_path.name
+    if name in SKIP_PATTERNS or any(fnmatch.fnmatch(name, pat) for pat in SKIP_PATTERNS):
+        return True
+    rel_posix = rel_path.as_posix()
+    for pat in ignore_patterns:
+        if pat.endswith("/"):
+            clean = pat.rstrip("/")
+            if rel_posix.startswith(f"{clean}/") or fnmatch.fnmatch(rel_posix, f"*/{clean}/*"):
+                return True
+            continue
+        if "/" not in pat and any(part == pat for part in rel_path.parts[:-1]):
+            return True
+        if fnmatch.fnmatch(rel_posix, pat) or fnmatch.fnmatch(name, pat):
+            return True
+    return False
+
+
 def _git_discover_files(root: Path) -> list[Path] | None:
     """Use git ls-files to list tracked and non-ignored untracked files."""
     try:
@@ -202,10 +262,6 @@ def _git_discover_files(root: Path) -> list[Path] | None:
         if not raw:
             continue
         candidate = root / raw.decode("utf-8", errors="surrogateescape")
-        if any(part in SKIP_DIRS for part in candidate.relative_to(root).parts[:-1]):
-            continue
-        if candidate.name in SKIP_PATTERNS:
-            continue
         if candidate.is_file() and not candidate.is_symlink():
             paths.append(candidate)
     return paths
@@ -217,22 +273,44 @@ def _walk_discover_files(root: Path) -> list[Path]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in filenames:
-            if name in SKIP_PATTERNS:
-                continue
             candidate = Path(dirpath, name)
             if not candidate.is_symlink() and candidate.is_file():
                 paths.append(candidate)
     return paths
 
 
-def discover_files(root: Path) -> list[Path]:
-    """Discover non-ignored, non-binary text files under root."""
+def _discover_files_with_skipped(root: Path) -> tuple[list[Path], list[str]]:
+    """Discover non-ignored text files under root and return skipped large relative paths."""
     resolved = root.resolve()
     candidates = _git_discover_files(resolved)
     if candidates is None:
         candidates = _walk_discover_files(resolved)
 
-    return sorted(path for path in candidates if is_text_file(path))
+    ignore_patterns = load_embedignore(resolved)
+    included: list[Path] = []
+    skipped_large: list[str] = []
+
+    for path in sorted(candidates):
+        rel = path.relative_to(resolved)
+        if is_ignored_path(rel, ignore_patterns):
+            continue
+        if not is_text_file(path):
+            continue
+        try:
+            if path.stat().st_size > MAX_FILE_BYTES:
+                skipped_large.append(rel.as_posix())
+                continue
+        except OSError:
+            continue
+        included.append(path)
+
+    return included, skipped_large
+
+
+def discover_files(root: Path) -> list[Path]:
+    """Discover non-ignored, non-binary text files under root."""
+    included, _skipped_large = _discover_files_with_skipped(root)
+    return included
 
 
 def _urlopen(req: urllib.request.Request, timeout: float):
@@ -342,7 +420,7 @@ def index_repo(
     db_path = db_path_for_root(resolved_root, cache_dir=cache_dir)
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    discovered = discover_files(resolved_root)
+    discovered, skipped_large_files = _discover_files_with_skipped(resolved_root)
     current_contents: dict[str, tuple[str, str]] = {}
     for file_path in discovered:
         content = read_text_if_valid(file_path)
@@ -414,6 +492,7 @@ def index_repo(
         "indexed_files": len(changed_files),
         "skipped_files": skipped_files,
         "removed_files": len(removed_paths),
+        "skipped_large_files": skipped_large_files,
         "total_chunks": total_chunks,
     }
 
