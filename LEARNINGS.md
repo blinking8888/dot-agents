@@ -49,3 +49,36 @@
 - Standalone CLI scripts (`# /// script`) executed across multiple repos or skill directories need deterministic module resolution for sibling skills.
 - Checking candidate paths relative to `Path(__file__)` as well as user skill stores (`~/.agents/skills`, `~/.gemini/skills`) ensures seamless imports without requiring global Python environment alterations.
 
+
+## Local LLM (`llama.cpp` + Vulkan)
+
+### 1. Vulkan Build Dependencies
+- Building `llama.cpp` with `-DGGML_VULKAN=ON` requires both `Vulkan-Headers` and `SPIRV-Headers` (`SPIRV-HeadersConfig.cmake`) in `$CMAKE_PREFIX_PATH` or system CMake paths when `glslc` is present.
+
+### 2. Non-Interactive `llama-cli` Scripts
+- Modern `llama-cli` enters interactive conversation mode and blocks at the `> ` prompt after generating a response unless `-st` (`--single-turn`) is passed. Always include `-st` in automated smoke tests.
+
+## PAGASA project
+
+- Sandbox mounts `.git` read-only: run only `git add`/`git commit` with BypassSandbox.
+- `ruff format` rewraps lines. Do string-replace edits after reading the formatted text, and assert the target exists.
+
+## iPod Mini + Rockbox (Linux)
+
+### 1. Detect and back up first
+- `lsusb` may be missing. Read `/sys/bus/usb/devices/*/{idVendor,product}`. iPod mini is `05ac:1205`.
+- Take a raw `dd` image before any change. Verify with `sha256sum`. Inspect partitions with `fdisk -l image`.
+
+### 2. Rockbox install on Arch
+- Package is `extra/rbutil`. The binary is `RockboxUtility`, not `rbutilqt`.
+- `sudo RockboxUtility` fails on Wayland (no display). Run as the normal user and `sudo chown $USER /dev/sdcX` for raw disk access.
+- The sandbox cannot see `/run/media`. Read the mounted iPod with BypassSandbox, for that one command only.
+
+### 3. Blind setup for a broken LCD
+- `config.cfg` does not exist until Rockbox saves a setting. Create it by hand: `lang`, `talk menu: on`, `talk dir/file: spell`.
+- Install the voice file (`english-us.voice`) first. Add a root `All.m3u8` playlist for blind playback.
+- Mini 2G build clears settings if Hold is on during boot.
+
+### 4. iPod music files
+- Files are scrambled (`iPod_Control/Music/F00/ABCD.mp3`). ID3 tags are intact. Rename by tags with ffprobe.
+- Output was buffered when stdout went to a file. Do not read the log until the task ends.
