@@ -12,3 +12,6 @@
 
 - Follow about 80% of the guidelines for ASD-STE100.
 
+## Permissions
+
+- **DO NOT ATTEMPT TO DO `sudo`**, ask the user for it.
